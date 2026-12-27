@@ -1,10 +1,38 @@
+/*
+  ESP32 Tilt Controller
+  ---------------------
+  - ESP32 membuat WiFi sendiri (access point), jadi tidak perlu router.
+  - MPU6050 membaca kemiringan, tombol dipakai untuk menembak.
+  - Data dikirim lewat WebSocket (port 81) sebagai paket BINER 41 byte:
+      byte 0-3   nomor urut (uint32, little-endian)
+      byte 4-5   roll  (int16, satuan 0,01 derajat)
+      byte 6-7   pitch (int16, satuan 0,01 derajat)
+      byte 8     flags (bit 0 = tombol boost/tembak)
+      byte 9-40  HMAC-SHA256 dari byte 0-8 (kunci rahasia sama dengan di game)
+    Game memeriksa HMAC dan nomor urut; paket palsu, rusak, atau ulang dibuang.
+
+  Wiring:
+    MPU6050 VCC -> 3V3        
+    MPU6050 GND -> GND
+    MPU6050 SDA -> GPIO 21
+    MPU6050 SCL -> GPIO 22
+    Tombol      -> satu kaki ke GPIO 4, kaki lain ke GND
+    LED         -> GPIO 2 lewat resistor 220 ohm ke GND (menyala saat pesawat tabrakan)
+
+  Arduino IDE: ganti nama file ini menjadi .ino, lalu install library
+  "WebSockets" (oleh Markus Sattler) lewat Library Manager.
+*/
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <WebSocketsServer.h>
+#include "mbedtls/md.h"
 
 const char* AP_SSID = "ESP32-Pesawat";
 const char* AP_PASS = "12345678";      // minimal 8 karakter
+
+// Kunci rahasia bersama (harus SAMA dengan SECRET di kedua file game)
+const char* HMAC_KEY = "Kelompok4-Sismul-TubesESP32";
 
 const int PIN_BUTTON = 4;
 const int PIN_LED    = 2;
@@ -15,12 +43,24 @@ WebSocketsServer ws(81);
 
 float rollDeg = 0, pitchDeg = 0;
 unsigned long lastSend = 0;
+uint32_t seqNo = 0;           // nomor urut paket, naik 1 setiap kirim
 unsigned long ledUntil = 0;   // LED menyala sampai waktu ini (saat pesawat tabrakan)
 
 int16_t baca16() {
   int16_t hi = Wire.read();
   int16_t lo = Wire.read();
   return (hi << 8) | lo;
+}
+
+// HMAC-SHA256 (mbedtls bawaan ESP32) -> 32 byte
+void hitungHmac(const uint8_t* data, size_t len, uint8_t* out) {
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, (const unsigned char*)HMAC_KEY, strlen(HMAC_KEY));
+  mbedtls_md_hmac_update(&ctx, data, len);
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
 }
 
 void onWsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
@@ -89,8 +129,15 @@ void loop() {
   int boost = (digitalRead(PIN_BUTTON) == LOW) ? 1 : 0;
 
   if (ws.connectedClients() > 0) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"roll\":%.1f,\"pitch\":%.1f,\"boost\":%d}", rollDeg, pitchDeg, boost);
-    ws.broadcastTXT(buf);
+    uint8_t pkt[41];
+    int16_t r16 = (int16_t)constrain(lroundf(rollDeg * 100), -32000, 32000);
+    int16_t p16 = (int16_t)constrain(lroundf(pitchDeg * 100), -32000, 32000);
+    memcpy(pkt + 0, &seqNo, 4);          // ESP32 little-endian
+    memcpy(pkt + 4, &r16, 2);
+    memcpy(pkt + 6, &p16, 2);
+    pkt[8] = boost ? 1 : 0;
+    hitungHmac(pkt, 9, pkt + 9);
+    seqNo++;
+    ws.broadcastBIN(pkt, sizeof(pkt));
   }
 }
